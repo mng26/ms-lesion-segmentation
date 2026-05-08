@@ -1,0 +1,9 @@
+numpy
+nibabel
+torch
+torchvision
+scipy
+scikit-image
+openpyxl
+matplotlib
+pandas
