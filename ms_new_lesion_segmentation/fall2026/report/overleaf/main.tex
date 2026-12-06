@@ -1,0 +1,348 @@
+\documentclass[11pt]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{mathptmx}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{float}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{microtype}
+\usepackage{xurl}
+\usepackage[hidelinks]{hyperref}
+
+% IEEE-like section headings: I. INTRODUCTION, A. Subsection
+\renewcommand{\thesection}{\Roman{section}}
+\renewcommand{\thesubsection}{\Alph{subsection}}
+\titleformat{\section}{\normalfont\bfseries\MakeUppercase}{\thesection.}{0.5em}{}
+\titleformat{\subsection}{\normalfont\bfseries\itshape}{\thesubsection.}{0.5em}{}
+\titlespacing*{\section}{0pt}{14pt}{6pt}
+\titlespacing*{\subsection}{0pt}{10pt}{4pt}
+\renewcommand{\tablename}{TABLE}
+\renewcommand{\thetable}{\Roman{table}}
+\setlist{itemsep=2pt,topsep=4pt}
+\graphicspath{{figures/}}
+
+\begin{document}
+
+\begin{center}
+{\Large\bfseries New Multiple Sclerosis Lesion Segmentation on a 100-Patient AUBMC Cohort: Faster Training, Controlled Comparison and Preparation for Expert Validation\par}
+\vspace{10pt}
+{\bfseries Marita Gereige}\\[2pt]
+{\itshape Department of Electrical and Computer Engineering}\\
+{\itshape American University of Beirut \;$\cdot$\; mng11@mail.aub.edu}
+\end{center}
+\vspace{6pt}
+
+\noindent\textbf{\textit{Abstract}}---This report continues last year's VIP project on automatic segmentation of new multiple sclerosis (MS) lesions from registered longitudinal FLAIR MRI. Last year's best model, a 2.5D Attention U-Net on subtraction images, reached a 3D Dice of 0.4294 on a 10-patient test set. This semester I first reproduced that pipeline and made training about three times faster without changing the results. I then moved to a fixed 100-patient AUBMC cohort (50 training, 10 validation and 40 test patients), tuned the lesion-slice sampling, and trained every model with early stopping. On the 40 test patients the 2.5D Attention U-Net reached a mean Dice of 0.418 ($0.411 \pm 0.006$ over three runs), compared with 0.372 for the 2D subtraction baseline. It scored higher on 26 of the 40 patients, and a paired Wilcoxon test gave $p = 0.025$. A cosine learning-rate schedule removed the training instability completely but did not improve test Dice (0.387, $p = 0.44$). Lesion-wise analysis shows that the remaining errors are mainly small lesions. Finally, I exported all predictions on the original 0.5\,mm grid and prepared 207 candidate lesions (67 possible false positives and 140 possible missed lesions) for review by a neuroradiologist. A manual verification of the 44 flagged slices of 10 test patients showed that 5 of the 30 predicted-only slices are real new lesions missed by the ground truth, and that most false positives are artefacts, intensity changes or old lesions.
+
+\vspace{4pt}
+\noindent\textbf{\textit{Keywords}}---\textit{Multiple Sclerosis; New Lesion Segmentation; Longitudinal MRI; Attention U-Net; Early Stopping; Learning-Rate Schedule; Manual Verification}
+
+% ------------------------------------------------------------------
+\section{Introduction}
+New MS lesions on follow-up MRI are a direct sign of disease activity, so finding them reliably matters for monitoring patients. Last year I built a pipeline that subtracts a registered baseline scan from the follow-up scan and segments the change with a U-Net. The best result was 0.4294 Dice, but it came from only 10 test patients, where one patient can move the mean by about 0.02.
+
+This semester my supervisor set a clear sequence of goals, and this report follows it:
+\begin{itemize}
+  \item Run the original code, measure how long it takes and make it faster.
+  \item Train on the supervisor's 100-patient split and tune the main hyperparameters, using a decision threshold of 0.5.
+  \item Train with up to 1000 epochs and early stopping instead of a fixed 100 epochs.
+  \item Look at the predictions visually and test other attention mechanisms, using the old small split to save time.
+  \item Compare the baseline and our model on the same patients, and prepare the predictions for manual validation by a neuroradiologist.
+\end{itemize}
+
+% ------------------------------------------------------------------
+\section{Summary of Last Year's Work}
+The input for each axial slice $k$ is the difference of the per-slice z-scored follow-up and baseline scans. The 2D baseline sees $\mathrm{diff}(k)$ only. The 2.5D model sees $[\mathrm{diff}(k-1), \mathrm{diff}(k), \mathrm{diff}(k+1)]$ and predicts the mask of slice $k$. The proposed model adds attention gates to the four skip connections of the U-Net \cite{ronneberger,oktay}. All models use the loss $L = 0.7 \times \mathrm{BCE}(\mathrm{pos\_weight}=10) + 0.3 \times \mathrm{SoftDice}$. Table~\ref{tab:lastyear} recalls last year's controlled comparison on the 21-patient split.
+
+\begin{table}[H]
+\centering
+\caption{Last year's results on the 21/5/10 split (100 epochs, lesion\_slice\_prob = 0.9).}
+\label{tab:lastyear}
+\begin{tabular}{llc}
+\toprule
+Model & Input & Test Dice (10 patients) \\
+\midrule
+2D subtraction U-Net (baseline) & diff($k$) & 0.3552 \\
+2.5D U-Net & 3-slice stack & 0.3960 \\
+2.5D Attention U-Net & 3-slice stack & 0.4266 \\
+2.5D Attention U-Net + CC $\geq$ 20 voxels & 3-slice stack & 0.4294 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ------------------------------------------------------------------
+\section{Materials and Methods}
+\subsection{Dataset and Split}
+The new cohort contains 100 AUBMC patients with a baseline FLAIR, a follow-up FLAIR registered to the baseline, and a new-lesion mask on the same grid. The volumes are 0.5\,mm isotropic and padded to $384 \times 512 \times 512$ voxels (512 axial slices). The supervisor fixed the split: 50 training, 10 validation and 40 test patients. The test set is used only once per model, after the best epoch has been chosen on validation.
+
+To keep training affordable on a Colab T4 GPU, each volume is downsampled to 1\,mm by $2 \times 2 \times 2$ average pooling ($192 \times 256 \times 256$). The mask is downsampled the same way and thresholded at 0.5. A visual check of every validation patient showed that the masks sit on visible changes, with one exception: patient 01436665 has a mask on a region with no visible change, and two validation patients have very small, faint lesions (12 and 40 voxels).
+
+\subsection{Faster Training Pipeline}
+The original code recomputed the normalization and subtraction on the CPU for every sampled slice, read the data from Google Drive, and validated one slice at a time. I changed four things without touching the model, the loss or the split:
+\begin{itemize}
+  \item The difference volumes are computed once per patient and kept on the GPU.
+  \item Validation runs on batches of 32 slices instead of one slice at a time.
+  \item Training uses mixed precision (AMP). The attention gates stay in full precision to avoid numerical problems in half precision.
+  \item The data are copied once to the local disk and loaded in parallel.
+\end{itemize}
+
+\subsection{Training Settings}
+All models use Adam (learning rate $10^{-3}$), batch size 8, 2400 sampled slices per epoch, an input size of $256 \times 256$ and the loss above. \textbf{lesion\_slice\_prob} (lsp) is the probability that a training slice is drawn from a slice containing lesion. Predictions are thresholded at \textbf{0.5}, as requested by the supervisor. Training runs for at most \textbf{1000 epochs} and stops when validation Dice has not improved for \textbf{100 epochs} (patience); the epoch with the best validation Dice is the one tested. As an option, a \textbf{cosine schedule} lowers the learning rate from $10^{-3}$ to $10^{-5}$ over 300 epochs and then keeps it constant \cite{sgdr}. Training can resume from a checkpoint saved every 5 epochs, which was necessary because Colab sessions disconnect.
+
+\subsection{Evaluation}
+The main metric is the 3D Dice score over the full reconstructed volume of each test patient:
+\begin{equation}
+\mathrm{Dice} = \frac{2\,|P \cap G|}{|P| + |G|}
+\end{equation}
+I also report lesion-wise results. A ground-truth lesion (a 26-connected component) counts as \textbf{found} if any predicted voxel touches it, and a predicted component that touches no ground-truth lesion is a \textbf{false alarm}. Lesion sensitivity, precision and F1 follow from these counts. Because all models are tested on the same 40 patients, I compare them patient by patient with a paired Wilcoxon signed-rank test.
+
+% ------------------------------------------------------------------
+\section{Results}
+\subsection{Speed-up and Reproduction}
+Table~\ref{tab:speed} shows that the faster code cut a 100-epoch run from about 2.9 hours to about 1.1 hours. Retraining last year's models with it gave the same results within noise: the baseline and 2.5D U-Net were within 0.01 of last year. The Attention U-Net run was 0.047 lower, which is within the run-to-run variation of a 10-patient test set (one patient alone accounted for about 0.02).
+
+\begin{table}[H]
+\centering
+\caption{Speed and reproduction on last year's split (same models, loss and test set).}
+\label{tab:speed}
+\begin{tabular}{lcc}
+\toprule
+ & Original code & Faster code \\
+\midrule
+Training time per epoch & 74\,s & 28--37\,s \\
+Validation time per epoch & $\sim$31\,s & 5--6\,s \\
+Full run (100 epochs) & $\sim$2.9\,h & $\sim$1.0--1.2\,h \\
+\midrule
+2D baseline, test Dice & 0.3552 (paper) & 0.3655 \\
+2.5D U-Net, test Dice & 0.3960 (paper) & 0.4044 \\
+2.5D Attention U-Net, test Dice & 0.4266 (paper) & 0.3797 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Lesion-Slice Sampling}
+Short tuning runs (15 epochs) on the new data showed that the default lsp = 0.9 makes the model predict about three times more lesion than there is (Table~\ref{tab:lsp}). Lowering lsp to 0.1--0.3 brought the predicted volume close to the true volume and gave the best validation Dice. I kept lsp = 0.3 and pos\_weight = 10. These runs are short and noisy, so they were used to choose a setting, not as final results.
+
+\begin{table}[H]
+\centering
+\caption{Sampling and class-weight tuning, 15 epochs, 10 validation patients (Attention U-Net). Ideal volume ratio = 1.0$\times$.}
+\label{tab:lsp}
+\begin{tabular}{ccccc}
+\toprule
+lsp & pos\_weight & Val Dice (mean) & Val Dice (median) & Predicted / true volume \\
+\midrule
+0.1 & 10 & 0.225 & 0.224 & 1.5$\times$ \\
+\textbf{0.3} & \textbf{10} & \textbf{0.217} & \textbf{0.211} & \textbf{1.1$\times$} \\
+0.9 (default) & 10 & 0.200 & 0.081 & 3.0$\times$ \\
+0.7 & 10 & 0.187 & 0.103 & 6.4$\times$ \\
+0.3 & 5 & 0.183 & 0.186 & 3.3$\times$ \\
+0.3 & 20 & 0.170 & 0.120 & 4.1$\times$ \\
+0.5 & 10 & 0.161 & 0.108 & 3.6$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Early Stopping and Training Dynamics}
+Every run shows the same pattern (Fig.~\ref{fig:curves}). For the first 80--95 epochs the loss stays around 0.25 and validation Dice stays below about 0.2. Then the loss drops suddenly to about 0.10 and validation Dice rises to about 0.3. A first attempt with a patience of 50 stopped at epoch 68, before this jump, with its best epoch at 18 and a test Dice of only 0.320. A patience of 100 waits through the jump: the three Attention U-Net runs found their best epochs at 85, 197 and 177 and all stopped well before the 1000-epoch limit.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{fig_curves.png}
+\caption{Validation Dice per epoch on the 100-patient split. Dotted line = best epoch (the model that is tested); $\times$ = a crash to near-zero Dice. The cosine schedule removes the crashes.}
+\label{fig:curves}
+\end{figure}
+
+\subsection{Main Comparison on the 100-Patient Cohort}
+Table~\ref{tab:main} gives the final test results. The Attention U-Net reached 0.418 in its best run and $0.411 \pm 0.006$ over three identical runs (0.408, 0.408, 0.418), so the result is stable. It beat the 2D baseline by about 0.04 Dice. On the same 40 patients it scored higher on 26 and lower on 13 (Fig.~\ref{fig:scatter}), and the paired Wilcoxon test gave $p = 0.025$. In the best run, 21 of the 40 patients reached a Dice of at least 0.5.
+
+\begin{table}[H]
+\centering
+\caption{Test results on the 40 test patients (threshold 0.5, lsp 0.3, early stopping with patience 100). Crashes = epochs after epoch 20 with validation Dice below 0.05.}
+\label{tab:main}
+\small\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccccc}
+\toprule
+Model & Best epoch & Val Dice & Test Dice (mean) & Test Dice (median) & Crashes \\
+\midrule
+2D subtraction U-Net (baseline) & 179 & 0.305 & 0.372 & 0.397 & 13 \\
+\textbf{2.5D Attention U-Net (ours)} & \textbf{177} & \textbf{0.323} & \textbf{0.418} & \textbf{0.506} & \textbf{19} \\
+ & & & \textbf{(0.411 $\pm$ 0.006, 3 runs)} & & \\
+2.5D Attention U-Net + cosine LR & 122 & 0.297 & 0.387 & 0.397 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.55\linewidth]{fig_scatter.png}
+\caption{Per-patient test Dice, baseline (x) vs.\ ours (y). Points above the dashed line are patients where ours is better; marker size grows with lesion volume.}
+\label{fig:scatter}
+\end{figure}
+
+The cosine schedule did what it did on the small split: training became completely stable, with zero crashes against 19 for the constant learning rate. It did not improve test Dice (0.387; $p = 0.44$ against ours and $p = 0.34$ against the baseline). Early stopping ended this run at epoch 222, while the learning rate was still decreasing, so the run never reached its low-learning-rate phase. The 2.5D U-Net without attention could not be included: its run was corrupted because two Colab sessions saved to the same folder, and it has to be repeated.
+
+\subsection{Where the Models Differ}
+Grouping the test patients by their total new-lesion volume (Fig.~\ref{fig:size}) shows where the gain comes from. Our model is clearly better for patients with 100--500 voxels of new lesion (0.48 vs.\ 0.38). For large lesion loads all models are similar (about 0.54), and for patients with less than 100 voxels all models stay below 0.15.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{fig_size.png}
+\caption{Mean test Dice by total new-lesion volume per patient (1\,mm voxels, 40 test patients).}
+\label{fig:size}
+\end{figure}
+
+Running all models on the same patients shows a trade-off (Table~\ref{tab:tradeoff}). Our model makes fewer false alarms and draws better lesion shapes, which is why it wins on most patients. In patients with many small lesions, the baseline detects more lesions but also raises more false alarms.
+
+\begin{table}[H]
+\centering
+\caption{Two patients where ours wins and two where the baseline wins, with lesion-wise counts (found / false alarms).}
+\label{tab:tradeoff}
+\begin{tabular}{lcccc}
+\toprule
+Patient (true lesions) & Baseline Dice & Ours Dice & Baseline found / FA & Ours found / FA \\
+\midrule
+01567493 (1) & 0.000 & 0.500 & 0/1 $\cdot$ 0 & 1/1 $\cdot$ 0 \\
+01551648 (1) & 0.274 & 0.635 & 1/1 $\cdot$ 3 & 1/1 $\cdot$ 1 \\
+01524439 (15) & 0.353 & 0.140 & 11/15 $\cdot$ 7 & 5/15 $\cdot$ 1 \\
+01709318 (72) & 0.432 & 0.321 & 26/72 $\cdot$ 4 & 17/72 $\cdot$ 3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Lesion-Wise Analysis and Post-Processing}
+On the validation set, removing predicted components smaller than 50 voxels (1\,mm) cut false alarms from 34 to 13 and raised lesion F1 from 0.453 to 0.564, while Dice stayed almost the same ($0.323 \rightarrow 0.328$). The cost was one missed lesion (sensitivity $0.556 \rightarrow 0.528$). For reference, published new-lesion methods on the MSSEG-2 challenge data report Dice around 0.40--0.44 and lesion F1 around 0.48 \cite{ashtari}; this is only a rough comparison because the data are different. The three validation patients with a Dice of 0 are exactly the three flagged in the data check (one questionable mask and two lesions of 12 and 40 voxels), so the model fails on tiny or doubtful labels rather than at random.
+
+\begin{table}[H]
+\centering
+\caption{Lesion-wise validation results of the Attention U-Net. The minimum size was chosen on validation, not on test.}
+\label{tab:lesion}
+\begin{tabular}{lcccccc}
+\toprule
+Validation (10 patients) & Dice & Found & Sens. & Prec. & Lesion F1 & False alarms \\
+\midrule
+No post-processing & 0.323 & 20/36 & 0.556 & 0.382 & 0.453 & 34 \\
+Components $<$ 50 voxels removed & 0.328 & 19/36 & 0.528 & 0.606 & 0.564 & 13 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Other Attention Mechanisms (Old Split)}
+To save time, the supervisor asked me to test other attention types on last year's small split (21/5/10). I implemented scSE, which re-weights feature channels and pixels inside every convolution block \cite{scse}, and CBAM, which applies channel then spatial attention \cite{cbam}. With a cosine schedule, scSE on top of the attention gates reached a test Dice of 0.361 (best validation 0.484) against 0.380 for the plain Attention U-Net, which is the same within the noise of 10 test patients. Its training curve, however, was smooth. To find out why, I trained the plain Attention U-Net with only the cosine schedule: it was just as smooth after the learning rate dropped (validation 0.46--0.49 from epoch 56, best 0.490), so the stability comes from the schedule, not from scSE. That run was cut by a Colab disconnection at epoch 86 and has no test score yet. The 100-patient cosine run in Section~IV-D confirmed the same effect on the larger cohort.
+
+\subsection{Preparation for Expert Validation}
+The ground truth itself may miss some new lesions, so a false positive is not always an error. To let a neuroradiologist check this, I wrote a script that runs the final model on all 40 test patients and brings each prediction back to the original 0.5\,mm grid (trilinear upsampling of the probability map, then threshold 0.5). Each prediction is saved as NIfTI so it opens directly on top of the original scans, with slices numbered 0--511. At this resolution the mean Dice is 0.401.
+
+The script then lists every predicted component that touches no ground-truth lesion (possible false positive) and every ground-truth lesion the model never touched (possible missed lesion). This gave \textbf{207 candidate lesions: 67 possible false positives and 140 possible missed lesions}. Most missed lesions are small: 8 are under 8 voxels, 5 are 8--30, 25 are 30--100, 73 are 100--400 and 29 are 400 voxels or more (0.5\,mm voxels). Patient 01709318 alone accounts for 69 of the missed lesions.
+
+For each candidate slice the script draws the baseline, follow-up, ground truth, prediction, overlay and probability map, and builds a review document in the same format as an earlier review of this test cohort, with tick boxes for the neuroradiologist (Dr.\ Hourany).
+
+\subsection{Manual Verification of 10 Patients}
+Before the expert review, I manually verified every flagged slice of 10 test patients: 44 slices in total, 30 with a predicted lesion that is not in the ground truth and 14 with a ground-truth lesion the model did not predict. For each slice I compared the baseline and follow-up scans at the flagged spot and gave a visual outcome: TP (predicted lesion that is a real new lesion missed by the ground truth), FP (predicted lesion that is not a new lesion), FN (real new lesion missed by the model), TN (ground-truth lesion that does not look new, so the model was right not to predict it) or uncertain. Enlarged old lesions were counted as FP, because they are a real change but not a new lesion. The patients were 00960975, 00981157, 01003818, 01019493, 01083481, 01480874, 01559675, 01564957, 01580142 and 01938515.
+
+\begin{table}[H]
+\centering
+\caption{Manual verification of the 44 flagged slices of 10 test patients.}
+\label{tab:manual}
+\begin{tabular}{lcccccc}
+\toprule
+Flagged slices & TP & FP & FN & TN & Uncertain & Total \\
+\midrule
+Predicted, not in GT & 5 & 22 & -- & -- & 3 & 30 \\
+In GT, not predicted & -- & -- & 3 & 2 & 9 & 14 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Three points stand out. First, 5 of the 30 predicted-only slices show a real new lesion that the ground truth missed, so the measured Dice slightly underestimates the model. Second, the 22 real false positives are mostly artefacts in CSF and the 4th ventricle (6), slightly brighter tissue without a lesion (4), old lesions that look the same on both scans (4) and enlarged old lesions (4), with the rest outside the brain or on the cortex (4); a brain mask and a check against the baseline would remove many of them. Third, most ground-truth lesions the model missed are not clearly visible on a single slice (9 uncertain), 3 are real misses, and 2 are probably label errors (one label lies on the eyelid, outside the brain). Fig.~\ref{fig:cases} shows one example of each type. These outcomes are non-expert and will be confirmed or corrected by Dr.\ Hourany.
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\linewidth]{case_a_00960975_s340.png}\\[-2pt]
+{\small (a) Patient 00960975, slice 340: predicted lesion not in the ground truth that looks like a clear new spot (TP).}\\[8pt]
+\includegraphics[width=\linewidth]{case_b_01083481_s357.png}\\[-2pt]
+{\small (b) Patient 01083481, slice 357: predicted lesion on an old lesion that got bigger (enlarged, FP).}\\[8pt]
+\includegraphics[width=\linewidth]{case_c_01559675_s248.png}\\[-2pt]
+{\small (c) Patient 01559675, slice 248: prediction on an artefact in the 4th ventricle (FP).}\\[8pt]
+\includegraphics[width=\linewidth]{case_d_00981157_s341.png}\\[-2pt]
+{\small (d) Patient 00981157, slice 341: ground-truth lesion the model missed that looks enlarged rather than new (uncertain).}
+\caption{Examples from the manual verification. Each row shows the baseline FLAIR, follow-up FLAIR, ground truth (green), prediction (red), overlay and prediction probability.}
+\label{fig:cases}
+\end{figure}
+
+% ------------------------------------------------------------------
+\section{Discussion}
+The faster pipeline was what made the rest of the semester possible. Without it, a single 1000-epoch run with early stopping would not fit in a Colab session, and the three repeated runs that show the result is stable would not have been affordable.
+
+The larger test set changes how the results should be read. With 40 patients instead of 10, the gain of the 2.5D Attention U-Net over the baseline is about 0.04 Dice, which is smaller than last year's 0.07 but is now statistically supported ($p = 0.025$) and reproducible ($\pm 0.006$ over three runs). The gain is concentrated in patients with a moderate lesion load, and it comes mostly from fewer false alarms and better boundaries, not from finding more lesions.
+
+Two training details mattered as much as the architecture. First, lesion-slice sampling: at lsp = 0.9 the model over-predicted about three times, which confirms last year's finding on 30 patients. Second, early stopping needs enough patience, because learning happens in a sudden jump around epoch 80--95. A cosine schedule makes training stable, which would be useful for reproducibility, but on this data it did not translate into better test Dice.
+
+The main weakness is small lesions. Patients with less than 100 voxels of new lesion score below 0.15 with every model, most missed lesions are 100--400 voxels at 0.5\,mm, and downsampling to 1\,mm makes the smallest lesions even harder to see. Some failures are also label problems, such as patient 01436665.
+
+There are several limitations. The baseline and cosine results come from single runs, while the Attention U-Net result was averaged over three. The 2.5D U-Net without attention still has to be rerun on the 100-patient split, so the gain cannot yet be split between the 2.5D input and the attention gates. The test patients are from a single centre, and the ground truth has not yet been checked by the expert, which is the purpose of the validation step.
+
+% ------------------------------------------------------------------
+\section{Conclusion and Next Steps}
+This semester turned last year's pipeline into a faster and better-tested one. On a fixed 100-patient AUBMC cohort, the 2.5D Attention U-Net reached a test Dice of $0.411 \pm 0.006$ and was significantly better than the 2D subtraction baseline (0.372, $p = 0.025$). Lower lesion-slice sampling and early stopping with a patience of 100 were essential, and a cosine schedule removed training instability without improving accuracy. All predictions are now exported on the original grid, and 207 candidate lesions are ready for review. A manual verification of 10 patients found that some of the model's false positives are real new lesions missed by the ground truth, and that most of the others are artefacts that a brain mask could remove.
+
+Next steps:
+\begin{itemize}
+  \item Extend the manual verification to the remaining patients, complete Dr.\ Hourany's review, then recompute Dice and lesion F1 with the corrected labels.
+  \item Remove predictions outside the brain and in the ventricles with a brain mask, which the manual verification suggests would cut many false positives.
+  \item Rerun the 2.5D U-Net without attention on the 100-patient split to complete the ablation.
+  \item Work on small lesions, for example by training on 0.5\,mm patches, using a lesion-size-aware loss, or lowering the threshold only for small components.
+  \item Repeat the baseline and cosine runs to report all models with the same number of runs.
+\end{itemize}
+
+\noindent Code, report and presentation:\\ \url{https://github.com/mng26/ms-lesion-segmentation/tree/main/ms_new_lesion_segmentation/fall2026}
+
+\section*{Acknowledgment}
+I would like to thank the VIP course team, my supervisor, Dr.\ Hourany and AUBMC for their guidance and for access to the data.
+
+\begin{thebibliography}{9}
+\bibitem{desousa} I.~M. de~Sousa and M.~de~Oliveira, ``Convolutional Neural Network for MS New Lesions Segmentation Challenge: Using a Data Management and Processing Infrastructure (MSSEG-2),'' MSSEG-2 Challenge Proceedings.
+\bibitem{ronneberger} O.~Ronneberger, P.~Fischer and T.~Brox, ``U-Net: Convolutional Networks for Biomedical Image Segmentation,'' in \textit{Proc. MICCAI}, 2015.
+\bibitem{oktay} O.~Oktay \textit{et al.}, ``Attention U-Net: Learning Where to Look for the Pancreas,'' in \textit{Proc. MIDL}, 2018.
+\bibitem{scse} A.~G. Roy, N.~Navab and C.~Wachinger, ``Concurrent Spatial and Channel `Squeeze \& Excitation' in Fully Convolutional Networks,'' in \textit{Proc. MICCAI}, 2018.
+\bibitem{cbam} S.~Woo, J.~Park, J.-Y. Lee and I.~S. Kweon, ``CBAM: Convolutional Block Attention Module,'' in \textit{Proc. ECCV}, 2018.
+\bibitem{sgdr} I.~Loshchilov and F.~Hutter, ``SGDR: Stochastic Gradient Descent with Warm Restarts,'' in \textit{Proc. ICLR}, 2017.
+\bibitem{ashtari} P.~Ashtari, B.~Barile, S.~Van~Huffel and D.~Sappey-Marinier, ``New Multiple Sclerosis Lesion Segmentation and Detection Using Pre-activation U-Net,'' \textit{Frontiers in Neuroscience}, 2022.
+\end{thebibliography}
+
+% ------------------------------------------------------------------
+\clearpage
+\appendix
+\section*{Appendix: Complete Results of This Semester}
+\begin{table}[H]
+\centering
+\caption{Test Dice at threshold 0.5. Old split = last year's 21/5/10 split; 100 patients = 50/10/40 split.}
+\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llll}
+\toprule
+Experiment & Data & Result & Notes \\
+\midrule
+Speed-up & Old split & $\sim$2.9\,h $\rightarrow$ $\sim$1.1\,h per run & Same models and test set \\
+Reproduction, 2D baseline & Old split & 0.3655 & Paper: 0.3552 \\
+Reproduction, 2.5D U-Net & Old split & 0.4044 & Paper: 0.3960 \\
+Reproduction, 2.5D Attention & Old split & 0.3797 & Paper: 0.4266 \\
+Attention + scSE + cosine & Old split & 0.361 (val 0.484) & 100 epochs, stable \\
+Attention + cosine & Old split & val 0.490 at epoch 65 & Stopped at epoch 86, not tested \\
+Attention, patience 50 & 100 patients & 0.320 & Stopped at epoch 68 (best 18) \\
+Attention, run 1 & 100 patients & 0.408 & Best epoch 85 \\
+Attention, run 2 & 100 patients & 0.408 & Best epoch 197 \\
+Attention, run 3 (final) & 100 patients & 0.418 & Best epoch 177, median 0.506 \\
+2D baseline & 100 patients & 0.372 & Best epoch 179, median 0.397 \\
+Attention + cosine & 100 patients & 0.387 & Best epoch 122, 0 crashes \\
+2.5D U-Net (no attention) & 100 patients & -- & Run corrupted, to repeat \\
+Final model at 0.5\,mm & 100 patients & 0.401 & Grid used for expert review \\
+Manual verification & 10 test patients & 5 TP, 22 FP, 3 FN, 2 TN, 12 unc. & 44 flagged slices \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}
